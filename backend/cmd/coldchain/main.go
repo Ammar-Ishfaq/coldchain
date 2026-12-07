@@ -7,22 +7,32 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/api"
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/db"
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/mqtt"
+	"github.com/Ammar-Ishfaq/coldchain/backend/internal/web"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
 
 func main() {
 	var (
-		addr   = flag.String("addr", ":8080", "HTTP server address")
-		dbPath = flag.String("db", "coldchain.db", "SQLite database path")
+		addr       = flag.String("addr", ":8080", "HTTP server address")
+		dbPath     = flag.String("db", "coldchain.db", "SQLite database path")
+		mqttBroker = flag.String("mqtt-broker", "tcp://test.mosquitto.org:1883", "MQTT broker URL")
+		mqttTopic  = flag.String("mqtt-topic", "coldchain/sensor/+/reading", "MQTT topic to subscribe")
+		seedDemo   = flag.Bool("seed-demo", false, "Seed demo data on first run")
 	)
 	flag.Parse()
+
+	// Seed demo flag from env overrides CLI
+	if os.Getenv("COLDCHAIN_SEED_DEMO") == "true" {
+		*seedDemo = true
+	}
 
 	// Initialize database
 	database, err := db.New(*dbPath)
@@ -39,18 +49,23 @@ func main() {
 
 	// Start MQTT subscriber
 	mqttSub := mqtt.NewSubscriber(database)
-	go mqttSub.Start("test.mosquitto.org:1883", "coldchain/sensor/+/reading")
+	go mqttSub.Start(*mqttBroker, *mqttTopic)
 
 	// Setup HTTP router
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(30 * time.Second))
-	r.Use(middleware.AllowContentType("application/json"))
+	r.Use(middleware.Compress(5))
+	r.Use(api.SecurityHeaders)
 
 	// Seed demo data
-	apiHandler := api.NewHandler(database)
-	apiHandler.SeedDemoData()
+	apiHandler := api.NewHandler(database, mqttSub)
+	if *seedDemo {
+		apiHandler.SeedDemoData()
+	}
+
+	r.Use(apiHandler.APIKeyAuth)
 
 	// API routes
 	r.Route("/api/v1", func(r chi.Router) {
@@ -59,27 +74,27 @@ func main() {
 		r.Get("/sensors/{id}/readings", apiHandler.GetSensorReadings)
 		r.Get("/sensors/{id}/alerts", apiHandler.GetSensorAlerts)
 		r.Get("/alerts/active", apiHandler.GetActiveAlerts)
+		r.Post("/alerts/{id}/resolve", apiHandler.ResolveAlert)
 		r.Get("/stats", apiHandler.GetDashboardStats)
 	})
 
-	// Serve embedded web dashboard
-	r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+	// Serve embedded web dashboard with SPA fallback
+	fileServer := web.Handler()
+	r.Get("/*", func(w http.ResponseWriter, r *http.Request) {
+		// API routes already handled above
+		// If path looks like a file, try to serve it
+		if strings.Contains(r.URL.Path, ".") && !strings.HasSuffix(r.URL.Path, "/") {
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		// Otherwise serve index.html for SPA routing
 		w.Header().Set("Content-Type", "text/html")
-		w.Write([]byte(`<!DOCTYPE html>
-<html>
-<head><title>ColdChain Dashboard</title></head>
-<body>
-  <div id="root"></div>
-  <script>
-    // Embedded dashboard placeholder
-    document.getElementById('root').innerHTML = '<h1>ColdChain Dashboard</h1><p>Build the React app and embed here.</p>';
-  </script>
-</body>
-</html>`))
+		w.Write(web.IndexHTML())
 	})
 
 	// Health check
 	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"ok"}`))
 	})
 
@@ -102,6 +117,10 @@ func main() {
 	<-quit
 
 	log.Println("Shutting down server...")
+
+	// Graceful MQTT shutdown
+	mqttSub.Stop()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

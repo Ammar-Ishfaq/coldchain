@@ -15,14 +15,14 @@ type Database struct {
 
 // Sensor represents a cold storage monitoring unit
 type Sensor struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Location    string    `json:"location"`
-	Type        string    `json:"type"` // "cold_room", "truck", "vaccine_fridge"
-	MinTemp     float64   `json:"min_temp"`
-	MaxTemp     float64   `json:"max_temp"`
-	CreatedAt   time.Time `json:"created_at"`
-	LastReading *Reading  `json:"last_reading,omitempty"`
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Location   string    `json:"location"`
+	Type       string    `json:"type"` // "cold_room", "truck", "vaccine_fridge"
+	MinTemp    float64   `json:"min_temp"`
+	MaxTemp    float64   `json:"max_temp"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastReading *Reading `json:"last_reading,omitempty"`
 }
 
 // Reading represents a single temperature measurement
@@ -37,19 +37,19 @@ type Reading struct {
 
 // Alert represents a temperature threshold violation
 type Alert struct {
-	ID        int       `json:"id"`
-	SensorID  string    `json:"sensor_id"`
-	Type      string    `json:"type"` // "HIGH_TEMP", "LOW_TEMP", "DOOR_OPEN", "BATTERY_LOW"
-	Message   string    `json:"message"`
-	Temp      float64   `json:"temp,omitempty"`
-	Resolved  bool      `json:"resolved"`
-	CreatedAt time.Time `json:"created_at"`
+	ID         int        `json:"id"`
+	SensorID   string     `json:"sensor_id"`
+	Type       string     `json:"type"` // "HIGH_TEMP", "LOW_TEMP", "DOOR_OPEN", "BATTERY_LOW"
+	Message    string     `json:"message"`
+	Temp       float64    `json:"temp,omitempty"`
+	Resolved   bool       `json:"resolved"`
+	CreatedAt  time.Time  `json:"created_at"`
 	ResolvedAt *time.Time `json:"resolved_at,omitempty"`
 }
 
 // New opens a SQLite database connection
 func New(path string) (*Database, error) {
-	conn, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_journal_mode=WAL")
+	conn, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_journal_mode=WAL&_pragma=foreign_keys(ON)")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -57,6 +57,10 @@ func New(path string) (*Database, error) {
 	if err := conn.Ping(); err != nil {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
+
+	conn.SetMaxOpenConns(10)
+	conn.SetMaxIdleConns(5)
+	conn.SetConnMaxLifetime(5 * time.Minute)
 
 	return &Database{conn: conn}, nil
 }
@@ -118,6 +122,52 @@ func (d *Database) InsertSensor(s *Sensor) error {
 		s.ID, s.Name, s.Location, s.Type, s.MinTemp, s.MaxTemp,
 	)
 	return err
+}
+
+// GetSensorByID returns a single sensor by ID
+func (d *Database) GetSensorByID(id string) (*Sensor, error) {
+	row := d.conn.QueryRow(`
+		SELECT s.id, s.name, s.location, s.type, s.min_temp, s.max_temp, s.created_at,
+			r.id, r.temp, r.door_open, r.battery, r.timestamp
+		FROM sensors s
+		LEFT JOIN (
+			SELECT sensor_id, MAX(timestamp) as max_ts
+			FROM readings WHERE sensor_id = ? GROUP BY sensor_id
+		) latest ON s.id = latest.sensor_id
+		LEFT JOIN readings r ON s.id = r.sensor_id AND r.timestamp = latest.max_ts
+		WHERE s.id = ?
+	`, id, id)
+
+	var s Sensor
+	var rID sql.NullInt64
+	var rTemp sql.NullFloat64
+	var rDoor sql.NullBool
+	var rBatt sql.NullInt64
+	var rTime sql.NullTime
+
+	err := row.Scan(
+		&s.ID, &s.Name, &s.Location, &s.Type, &s.MinTemp, &s.MaxTemp, &s.CreatedAt,
+		&rID, &rTemp, &rDoor, &rBatt, &rTime,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if rID.Valid {
+		s.LastReading = &Reading{
+			ID:        int(rID.Int64),
+			SensorID:  s.ID,
+			Temp:      rTemp.Float64,
+			DoorOpen:  rDoor.Bool,
+			Battery:   int(rBatt.Int64),
+			Timestamp: rTime.Time,
+		}
+	}
+
+	return &s, nil
 }
 
 // GetSensors returns all sensors with their latest reading
@@ -186,6 +236,9 @@ func (d *Database) GetReadings(sensorID string, limit int) ([]Reading, error) {
 	if limit <= 0 {
 		limit = 100
 	}
+	if limit > 1000 {
+		limit = 1000
+	}
 
 	rows, err := d.conn.Query(
 		"SELECT id, sensor_id, temp, door_open, battery, timestamp FROM readings WHERE sensor_id = ? ORDER BY timestamp DESC LIMIT ?",
@@ -219,6 +272,15 @@ func (d *Database) InsertAlert(a *Alert) error {
 	return err
 }
 
+// ResolveAlert marks an alert as resolved
+func (d *Database) ResolveAlert(alertID int) error {
+	_, err := d.conn.Exec(
+		"UPDATE alerts SET resolved = TRUE, resolved_at = ? WHERE id = ?",
+		time.Now().UTC(), alertID,
+	)
+	return err
+}
+
 // GetActiveAlerts returns unresolved alerts
 func (d *Database) GetActiveAlerts() ([]Alert, error) {
 	rows, err := d.conn.Query(
@@ -243,11 +305,21 @@ func (d *Database) GetActiveAlerts() ([]Alert, error) {
 	return alerts, rows.Err()
 }
 
-// GetSensorAlerts returns all alerts for a specific sensor
-func (d *Database) GetSensorAlerts(sensorID string) ([]Alert, error) {
+// GetSensorAlerts returns paginated alerts for a specific sensor
+func (d *Database) GetSensorAlerts(sensorID string, limit int, offset int) ([]Alert, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
 	rows, err := d.conn.Query(
-		"SELECT id, sensor_id, type, message, temp, resolved, created_at, resolved_at FROM alerts WHERE sensor_id = ? ORDER BY created_at DESC",
-		sensorID,
+		"SELECT id, sensor_id, type, message, temp, resolved, created_at, resolved_at FROM alerts WHERE sensor_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+		sensorID, limit, offset,
 	)
 	if err != nil {
 		return nil, err
@@ -278,20 +350,26 @@ func (d *Database) GetDashboardStats() (map[string]interface{}, error) {
 
 	// Total sensors
 	var sensorCount int
-	_ = d.conn.QueryRow("SELECT COUNT(*) FROM sensors").Scan(&sensorCount)
+	if err := d.conn.QueryRow("SELECT COUNT(*) FROM sensors").Scan(&sensorCount); err != nil {
+		return nil, fmt.Errorf("sensor count: %w", err)
+	}
 	stats["total_sensors"] = sensorCount
 
 	// Active alerts
 	var alertCount int
-	_ = d.conn.QueryRow("SELECT COUNT(*) FROM alerts WHERE resolved = FALSE").Scan(&alertCount)
+	if err := d.conn.QueryRow("SELECT COUNT(*) FROM alerts WHERE resolved = FALSE").Scan(&alertCount); err != nil {
+		return nil, fmt.Errorf("alert count: %w", err)
+	}
 	stats["active_alerts"] = alertCount
 
 	// Latest average temp
 	var avgTemp sql.NullFloat64
-	_ = d.conn.QueryRow(`
-		SELECT AVG(temp) FROM readings 
+	if err := d.conn.QueryRow(`
+		SELECT AVG(temp) FROM readings
 		WHERE timestamp > datetime('now', '-1 hour')
-	`).Scan(&avgTemp)
+	`).Scan(&avgTemp); err != nil {
+		return nil, fmt.Errorf("avg temp: %w", err)
+	}
 	if avgTemp.Valid {
 		stats["avg_temp_last_hour"] = avgTemp.Float64
 	} else {
@@ -300,7 +378,9 @@ func (d *Database) GetDashboardStats() (map[string]interface{}, error) {
 
 	// Total readings today
 	var readingsToday int
-	_ = d.conn.QueryRow("SELECT COUNT(*) FROM readings WHERE date(timestamp) = date('now')").Scan(&readingsToday)
+	if err := d.conn.QueryRow("SELECT COUNT(*) FROM readings WHERE date(timestamp) = date('now')").Scan(&readingsToday); err != nil {
+		return nil, fmt.Errorf("readings today: %w", err)
+	}
 	stats["readings_today"] = readingsToday
 
 	return stats, nil

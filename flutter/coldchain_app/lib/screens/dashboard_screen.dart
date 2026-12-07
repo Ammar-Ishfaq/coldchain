@@ -56,7 +56,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       case 'cold':
         return Icons.ac_unit;
       case 'door_open':
-        return Icons.door_open;
+        return Icons.sensor_door_outlined;
       case 'low_battery':
         return Icons.battery_alert;
       default:

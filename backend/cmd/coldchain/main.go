@@ -48,10 +48,12 @@ func main() {
 	r.Use(middleware.Timeout(30 * time.Second))
 	r.Use(middleware.AllowContentType("application/json"))
 
+	// Seed demo data
+	apiHandler := api.NewHandler(database)
+	apiHandler.SeedDemoData()
+
 	// API routes
 	r.Route("/api/v1", func(r chi.Router) {
-		apiHandler := api.NewHandler(database)
-		
 		r.Get("/sensors", apiHandler.ListSensors)
 		r.Post("/sensors", apiHandler.RegisterSensor)
 		r.Get("/sensors/{id}/readings", apiHandler.GetSensorReadings)

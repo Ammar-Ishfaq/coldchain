@@ -164,13 +164,15 @@ func (h *Handler) SeedDemoData() {
 		{ID: "S003", Name: "Truck TK-447", Location: "Karachi-Multan Route", Type: "truck", MinTemp: -2.0, MaxTemp: 5.0},
 	}
 
+	// Insert some demo readings
+	now := time.Now().UTC()
 	for i := range demoSensors {
-		demoSensors[i].CreatedAt = time.Now().UTC()
+		demoSensors[i].CreatedAt = now
 		_ = h.database.InsertSensor(&demoSensors[i])
 	}
 
 	// Insert some demo readings
-	now := time.Now().UTC()
+	now = time.Now().UTC()
 	for i := 0; i < 24; i++ {
 		temp := 4.0 + float64(i%5) - 2.0  // fluctuate between 2-7C
 		reading := &db.Reading{

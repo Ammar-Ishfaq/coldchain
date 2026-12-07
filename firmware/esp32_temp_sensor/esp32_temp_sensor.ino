@@ -80,8 +80,8 @@ void readAndPublish() {
   
   // Check if sensor is connected
   if (currentTemp == DEVICE_DISCONNECTED_C || currentTemp < -55.0) {
-    Serial.println("ERROR: DS18B20 not connected or reading invalid!");
-    currentTemp = -127.0;  // Error code
+    Serial.println("ERROR: DS18B20 not connected! Skipping publish.");
+    return;  // Don't publish invalid readings
   }
   
   // Read door sensor (inverted because of pull-up)

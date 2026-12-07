@@ -138,7 +138,7 @@ func (d *Database) GetSensors() ([]Sensor, error) {
 	}
 	defer rows.Close()
 
-	var sensors []Sensor
+	var sensors []Sensor = []Sensor{}
 	for rows.Next() {
 		var s Sensor
 		var rID sql.NullInt64

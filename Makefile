@@ -17,7 +17,6 @@ demo: web server
 simulate:
 	go run ./simulator
 
-test:
+test: web
 	go vet ./... && go test -race ./...
-	cd web/dashboard && npm run build
 	cd flutter/coldchain_app && flutter analyze && flutter test

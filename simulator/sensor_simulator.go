@@ -1,123 +1,115 @@
+// Command simulator stands in for ESP32 devices: same topics, same last will.
+//
+// The demo scenario walks through a warm excursion, a door left open and a
+// device losing power, so every alert type can be shown in about three minutes.
 package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
-	"math/rand"
+	"log"
+	"math"
+	"math/rand/v2"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"github.com/eclipse/paho.mqtt.golang"
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
-// VirtualSensor simulates one ESP32 device
-type VirtualSensor struct {
-	ID       string
-	MinTemp  float64
-	MaxTemp  float64
-	BaseTemp float64
-	Current  float64
-	Battery  int
-	DoorOpen bool
+type device struct {
+	id            string
+	target, temp  float64
+	spread        float64
+	battery       float64
+	door, powered bool
+	client        mqtt.Client
 }
 
 func main() {
-	broker := "tcp://test.mosquitto.org:1883"
-	if len(os.Args) > 1 {
-		broker = os.Args[1]
+	broker := flag.String("broker", "tcp://localhost:1883", "MQTT broker URL")
+	prefix := flag.String("prefix", "coldchain", "topic prefix")
+	interval := flag.Duration("interval", 3*time.Second, "publish interval")
+	scenario := flag.Bool("scenario", true, "play the demo incidents on a loop")
+	flag.Parse()
+
+	devices := []*device{
+		{id: "S001", target: 5, spread: 0.3, battery: 96},
+		{id: "S002", target: 2, spread: 0.25, battery: 89},
+		{id: "S003", target: 1.5, spread: 0.4, battery: 24},
+		{id: "S004", target: -20, spread: 0.5, battery: 75},
 	}
-
-	sensors := []*VirtualSensor{
-		{ID: "S001", MinTemp: 2.0, MaxTemp: 8.0, BaseTemp: 4.5, Battery: 100},
-		{ID: "S002", MinTemp: 0.0, MaxTemp: 4.0, BaseTemp: 2.0, Battery: 92},
-		{ID: "S003", MinTemp: -2.0, MaxTemp: 5.0, BaseTemp: 1.5, Battery: 78},
+	for _, d := range devices {
+		d.temp, d.powered = d.target, true
+		status := fmt.Sprintf("%s/sensor/%s/status", *prefix, d.id)
+		d.client = mqtt.NewClient(mqtt.NewClientOptions().AddBroker(*broker).
+			SetClientID("sim-"+d.id).
+			SetUsername(os.Getenv("COLDCHAIN_MQTT_USERNAME")).SetPassword(os.Getenv("COLDCHAIN_MQTT_PASSWORD")).
+			SetConnectRetry(true).SetConnectRetryInterval(time.Second).SetAutoReconnect(true).
+			SetWill(status, `{"online":false}`, 1, true).
+			SetOnConnectHandler(func(c mqtt.Client) { c.Publish(status, 1, true, `{"online":true}`) }))
+		if t := d.client.Connect(); t.Wait() && t.Error() != nil {
+			log.Fatal(t.Error())
+		}
 	}
-
-	opts := mqtt.NewClientOptions()
-	opts.AddBroker(broker)
-	opts.SetClientID("coldchain-simulator-" + fmt.Sprintf("%d", time.Now().Unix()))
-	opts.SetConnectRetry(true)
-	opts.SetAutoReconnect(true)
-
-	client := mqtt.NewClient(opts)
-	if token := client.Connect(); token.Wait() && token.Error() != nil {
-		fmt.Printf("Failed to connect to MQTT broker %s: %v\n", broker, token.Error())
-		os.Exit(1)
-	}
-	fmt.Printf("Connected to MQTT broker: %s\n", broker)
-	fmt.Printf("Simulating %d sensors. Press Ctrl+C to stop.\n", len(sensors))
-
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-
-	simulateCycle(client, sensors)
+	log.Printf("simulating %d sensors against %s", len(devices), *broker)
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
+	tick := time.NewTicker(*interval)
+	defer tick.Stop()
+	start := time.Now()
 	for {
+		if *scenario {
+			play(devices, *prefix, time.Since(start)%(3*time.Minute))
+		}
+		for _, d := range devices {
+			d.publish(*prefix)
+		}
 		select {
-		case <-ticker.C:
-			simulateCycle(client, sensors)
+		case <-tick.C:
 		case <-quit:
-			fmt.Println("\nShutting down simulator...")
-			client.Disconnect(250)
+			for _, d := range devices {
+				d.client.Disconnect(100)
+			}
 			return
 		}
 	}
 }
 
-func simulateCycle(client mqtt.Client, sensors []*VirtualSensor) {
-	now := time.Now().UTC()
+func between(t time.Duration, from, to int) bool {
+	return t >= time.Duration(from)*time.Second && t < time.Duration(to)*time.Second
+}
 
-	for _, s := range sensors {
-		drift := (rand.Float64() - 0.5) * 1.5
-		s.Current = s.BaseTemp + drift
-
-		if rand.Float64() < 0.05 {
-			s.Current = s.MaxTemp + rand.Float64()*3.0
-		}
-
-		if rand.Float64() < 0.03 {
-			s.DoorOpen = true
-		} else {
-			s.DoorOpen = false
-		}
-
-		s.Battery -= rand.Intn(2)
-		if s.Battery < 15 {
-			s.Battery = 100
-		}
-
-		payload := map[string]interface{}{
-			"sensor_id": s.ID,
-			"temp":      round(s.Current, 2),
-			"door_open": s.DoorOpen,
-			"battery":   s.Battery,
-			"timestamp": now.Format(time.RFC3339),
-		}
-
-		data, _ := json.Marshal(payload)
-		topic := fmt.Sprintf("coldchain/sensor/%s/reading", s.ID)
-
-		token := client.Publish(topic, 1, false, data)
-		token.Wait()
-
-		if token.Error() != nil {
-			fmt.Printf("Publish failed for %s: %v\n", s.ID, token.Error())
-		} else {
-			fmt.Printf("[%s] %s: %.1fC | door=%v | batt=%d%%\n",
-				now.Format("15:04:05"), s.ID, s.Current, s.DoorOpen, s.Battery)
-		}
+func play(ds []*device, prefix string, t time.Duration) {
+	ds[1].target = 2
+	if between(t, 20, 75) {
+		ds[1].target = 6.5 // compressor struggling
+	}
+	ds[2].door = between(t, 45, 100)
+	// S004 loses power: the last will is simulated by publishing it.
+	off := between(t, 90, 140)
+	if off == ds[3].powered {
+		ds[3].powered = !off
+		ds[3].client.Publish(fmt.Sprintf("%s/sensor/%s/status", prefix, ds[3].id), 1, true, fmt.Sprintf(`{"online":%t}`, !off))
 	}
 }
 
-func round(val float64, precision int) float64 {
-	p := float64(1)
-	for i := 0; i < precision; i++ {
-		p *= 10
+func (d *device) publish(prefix string) {
+	if !d.powered {
+		return
 	}
-	return float64(int(val*p+0.5)) / p
+	goal := d.target
+	if d.door {
+		goal += 2.5
+	}
+	d.temp += (goal-d.temp)*0.2 + (rand.Float64()-0.5)*d.spread
+	d.battery = math.Max(d.battery-0.02, 5)
+	body, _ := json.Marshal(map[string]any{
+		"sensor_id": d.id, "temp": math.Round(d.temp*100) / 100, "door_open": d.door,
+		"battery": int(d.battery), "timestamp": time.Now().UTC().Format(time.RFC3339),
+	})
+	d.client.Publish(fmt.Sprintf("%s/sensor/%s/reading", prefix, d.id), 1, false, body)
 }

@@ -1,272 +1,113 @@
+// Package mqtt ingests device messages.
 package mqtt
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"regexp"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/db"
-	"github.com/eclipse/paho.mqtt.golang"
+	"github.com/Ammar-Ishfaq/coldchain/backend/internal/monitor"
+	paho "github.com/eclipse/paho.mqtt.golang"
 )
 
-// Subscriber handles incoming MQTT messages from ESP32 sensors
+// Config describes the broker connection.
+type Config struct{ Broker, Username, Password, Prefix string }
+
+// Subscriber consumes readings and device status.
 type Subscriber struct {
-	database     *db.Database
-	client       mqtt.Client
-	clientID     string
-	sensorCache  map[string]*db.Sensor
-	mu           sync.RWMutex
-	stopCh       chan struct{}
-	stoppedCh    chan struct{}
+	mon    *monitor.Monitor
+	client paho.Client
 }
 
-// NewSubscriber creates a new MQTT subscriber
-func NewSubscriber(database *db.Database) *Subscriber {
-	return &Subscriber{
-		database:    database,
-		clientID:    "coldchain-backend",
-		sensorCache: make(map[string]*db.Sensor),
-		stopCh:      make(chan struct{}),
-		stoppedCh:   make(chan struct{}),
+var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// Start connects in the background, retrying until the broker is reachable.
+func Start(cfg Config, mon *monitor.Monitor) *Subscriber {
+	s := &Subscriber{mon: mon}
+	opts := paho.NewClientOptions().
+		AddBroker(cfg.Broker).
+		SetClientID(fmt.Sprintf("coldchain-backend-%08x", rand.Uint32())).
+		SetUsername(cfg.Username).SetPassword(cfg.Password).
+		SetAutoReconnect(true).SetConnectRetry(true).
+		SetConnectRetryInterval(2 * time.Second).SetMaxReconnectInterval(time.Minute).
+		SetConnectionLostHandler(func(_ paho.Client, err error) { log.Printf("MQTT connection lost: %v", err) }).
+		SetOnConnectHandler(func(c paho.Client) {
+			topics := map[string]byte{cfg.Prefix + "/sensor/+/reading": 1, cfg.Prefix + "/sensor/+/status": 1}
+			if t := c.SubscribeMultiple(topics, s.handle); t.Wait() && t.Error() != nil {
+				log.Printf("MQTT subscribe: %v", t.Error())
+				return
+			}
+			log.Printf("MQTT connected to %s", cfg.Broker)
+		})
+	s.client = paho.NewClient(opts)
+	s.client.Connect()
+	return s
+}
+
+// Connected reports broker reachability.
+func (s *Subscriber) Connected() bool { return s.client.IsConnectionOpen() }
+
+// Stop disconnects.
+func (s *Subscriber) Stop() { s.client.Disconnect(250) }
+
+type payload struct {
+	SensorID  string   `json:"sensor_id"`
+	Temp      *float64 `json:"temp"`
+	DoorOpen  bool     `json:"door_open"`
+	Battery   *int     `json:"battery"`
+	Timestamp string   `json:"timestamp"`
+	Buffered  bool     `json:"buffered"`
+}
+
+func (s *Subscriber) handle(_ paho.Client, msg paho.Message) {
+	parts := strings.Split(msg.Topic(), "/")
+	if len(parts) < 3 {
+		return
 	}
-}
-
-// sensorPayload matches the JSON sent by ESP32 firmware
-type sensorPayload struct {
-	SensorID  string  `json:"sensor_id"`
-	Temp      float64 `json:"temp"`
-	DoorOpen  bool    `json:"door_open"`
-	Battery   int     `json:"battery"`
-	Timestamp string  `json:"timestamp"`
-}
-
-var validSensorID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-
-// Start connects to MQTT broker and subscribes to sensor topics
-func (s *Subscriber) Start(brokerURL, topic string) {
-	defer close(s.stoppedCh)
-
-	// Pre-load sensor cache
-	s.refreshCache()
-
-	opts := mqtt.NewClientOptions()
-	opts.AddBroker(brokerURL)
-	opts.SetClientID(s.clientID)
-	opts.SetAutoReconnect(true)
-	opts.SetConnectRetry(true)
-	opts.SetConnectRetryInterval(5 * time.Second)
-	opts.SetMaxReconnectInterval(60 * time.Second)
-	opts.SetKeepAlive(30 * time.Second)
-	opts.SetPingTimeout(10 * time.Second)
-	opts.SetConnectionLostHandler(func(client mqtt.Client, err error) {
-		log.Printf("MQTT connection lost: %v", err)
-	})
-	opts.SetOnConnectHandler(func(client mqtt.Client) {
-		log.Printf("MQTT connected. Subscribing to %s", topic)
-		if token := client.Subscribe(topic, 1, s.messageHandler); token.Wait() && token.Error() != nil {
-			log.Printf("Subscribe error: %v", token.Error())
+	id, kind := parts[len(parts)-2], parts[len(parts)-1]
+	if kind == "status" {
+		var st struct {
+			Online *bool `json:"online"`
 		}
-	})
-
-	s.client = mqtt.NewClient(opts)
-
-	// Retry initial connection with backoff
-	for {
-		if token := s.client.Connect(); token.Wait() && token.Error() == nil {
-			break
-		} else {
-			log.Printf("MQTT connection failed: %v. Retrying...", token.Error())
+		// A retained "offline" is replayed on every subscribe and is still true.
+		if json.Unmarshal(msg.Payload(), &st) == nil && st.Online != nil && !*st.Online {
+			s.mon.DeviceDown(id)
 		}
-		select {
-		case <-s.stopCh:
-			return
-		case <-time.After(5 * time.Second):
-		}
+		return
 	}
-
-	// Wait for shutdown signal
-	<-s.stopCh
-
-	log.Println("MQTT subscriber shutting down...")
-	s.client.Disconnect(250)
-	log.Println("MQTT subscriber stopped")
-}
-
-// Stop signals the subscriber to shut down gracefully
-func (s *Subscriber) Stop() {
-	close(s.stopCh)
-	<-s.stoppedCh
-}
-
-// refreshCache loads all sensors into memory
-func (s *Subscriber) refreshCache() {
-	sensors, err := s.database.GetSensors()
+	r, live, err := Decode(id, msg.Payload(), time.Now().UTC())
+	if err == nil {
+		err = s.mon.Ingest(r, live)
+	}
 	if err != nil {
-		log.Printf("Failed to load sensor cache: %v", err)
-		return
-	}
-	s.mu.Lock()
-	for i := range sensors {
-		s.sensorCache[sensors[i].ID] = &sensors[i]
-	}
-	s.mu.Unlock()
-}
-
-// getSensor looks up a sensor from the in-memory cache
-func (s *Subscriber) getSensor(id string) *db.Sensor {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.sensorCache[id]
-}
-
-// addSensor adds a newly registered sensor to the cache
-func (s *Subscriber) addSensor(sensor *db.Sensor) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sensorCache[sensor.ID] = sensor
-}
-
-func (s *Subscriber) messageHandler(client mqtt.Client, msg mqtt.Message) {
-	log.Printf("MQTT [%s]: %s", msg.Topic(), string(msg.Payload()))
-
-	var payload sensorPayload
-	if err := json.Unmarshal(msg.Payload(), &payload); err != nil {
-		log.Printf("Failed to parse MQTT payload: %v", err)
-		return
-	}
-
-	// Validate payload
-	if err := s.validatePayload(&payload); err != nil {
-		log.Printf("Invalid MQTT payload: %v", err)
-		return
-	}
-
-	// Parse timestamp
-	ts, err := time.Parse(time.RFC3339, payload.Timestamp)
-	if err != nil {
-		ts = time.Now().UTC()
-	}
-	if ts.Before(time.Now().UTC().Add(-24 * time.Hour)) || ts.After(time.Now().UTC().Add(5 * time.Minute)) {
-		ts = time.Now().UTC()
-	}
-
-	// Insert reading
-	reading := &db.Reading{
-		SensorID:  payload.SensorID,
-		Temp:      payload.Temp,
-		DoorOpen:  payload.DoorOpen,
-		Battery:   payload.Battery,
-		Timestamp: ts,
-	}
-
-	if err := s.database.InsertReading(reading); err != nil {
-		log.Printf("Failed to insert reading: %v", err)
-		return
-	}
-
-	log.Printf("Stored reading: sensor=%s temp=%.2fC door=%v battery=%d%%",
-		payload.SensorID, payload.Temp, payload.DoorOpen, payload.Battery)
-
-	// Check thresholds and create alerts
-	s.checkAlerts(&payload)
-}
-
-func (s *Subscriber) validatePayload(p *sensorPayload) error {
-	if p.SensorID == "" || len(p.SensorID) > 64 || !validSensorID.MatchString(p.SensorID) {
-		return fmt.Errorf("invalid sensor_id")
-	}
-	if p.Temp < -55 || p.Temp > 125 {
-		return fmt.Errorf("temp out of range: %f", p.Temp)
-	}
-	if p.Battery < 0 || p.Battery > 100 {
-		return fmt.Errorf("battery out of range: %d", p.Battery)
-	}
-	return nil
-}
-
-func (s *Subscriber) checkAlerts(p *sensorPayload) {
-	sensor := s.getSensor(p.SensorID)
-	if sensor == nil {
-		// Try refreshing cache once
-		s.refreshCache()
-		sensor = s.getSensor(p.SensorID)
-		if sensor == nil {
-			log.Printf("Sensor %s not registered, skipping alert check", p.SensorID)
-			return
-		}
-	}
-
-	now := time.Now().UTC()
-
-	// High temperature alert
-	if p.Temp > sensor.MaxTemp {
-		alert := &db.Alert{
-			SensorID:  p.SensorID,
-			Type:      "HIGH_TEMP",
-			Message:   fmt.Sprintf("Temperature %.1fC exceeds max threshold %.1fC", p.Temp, sensor.MaxTemp),
-			Temp:      p.Temp,
-			CreatedAt: now,
-		}
-		if err := s.database.InsertAlert(alert); err != nil {
-			log.Printf("Failed to insert alert: %v", err)
-		} else {
-			log.Printf("ALERT: HIGH_TEMP for sensor %s", p.SensorID)
-		}
-	}
-
-	// Low temperature alert
-	if p.Temp < sensor.MinTemp && p.Temp > -100 {
-		alert := &db.Alert{
-			SensorID:  p.SensorID,
-			Type:      "LOW_TEMP",
-			Message:   fmt.Sprintf("Temperature %.1fC below min threshold %.1fC", p.Temp, sensor.MinTemp),
-			Temp:      p.Temp,
-			CreatedAt: now,
-		}
-		if err := s.database.InsertAlert(alert); err != nil {
-			log.Printf("Failed to insert alert: %v", err)
-		} else {
-			log.Printf("ALERT: LOW_TEMP for sensor %s", p.SensorID)
-		}
-	}
-
-	// Door open alert
-	if p.DoorOpen {
-		alert := &db.Alert{
-			SensorID:  p.SensorID,
-			Type:      "DOOR_OPEN",
-			Message:   "Cold room door is open",
-			Temp:      p.Temp,
-			CreatedAt: now,
-		}
-		if err := s.database.InsertAlert(alert); err != nil {
-			log.Printf("Failed to insert alert: %v", err)
-		} else {
-			log.Printf("ALERT: DOOR_OPEN for sensor %s", p.SensorID)
-		}
-	}
-
-	// Battery low alert
-	if p.Battery < 20 {
-		alert := &db.Alert{
-			SensorID:  p.SensorID,
-			Type:      "BATTERY_LOW",
-			Message:   fmt.Sprintf("Battery at %d%%", p.Battery),
-			Temp:      p.Temp,
-			CreatedAt: now,
-		}
-		if err := s.database.InsertAlert(alert); err != nil {
-			log.Printf("Failed to insert alert: %v", err)
-		} else {
-			log.Printf("ALERT: BATTERY_LOW for sensor %s", p.SensorID)
-		}
+		log.Printf("MQTT %s rejected: %v", msg.Topic(), err)
 	}
 }
 
-// AddSensor adds a sensor to the local cache (called after registration)
-func (s *Subscriber) AddSensor(sensor *db.Sensor) {
-	s.addSensor(sensor)
+// Decode validates a reading published on the topic for topicID.
+func Decode(topicID string, body []byte, now time.Time) (*db.Reading, bool, error) {
+	var p payload
+	if err := json.Unmarshal(body, &p); err != nil {
+		return nil, false, err
+	}
+	switch {
+	case !validID.MatchString(p.SensorID) || p.SensorID != topicID:
+		return nil, false, errors.New("sensor_id missing or does not match topic")
+	case p.Temp == nil || *p.Temp < -55 || *p.Temp > 125:
+		return nil, false, errors.New("temp missing or out of range")
+	case p.Battery == nil || *p.Battery < 0 || *p.Battery > 100:
+		return nil, false, errors.New("battery missing or out of range")
+	}
+	// Devices without a synced clock omit the timestamp.
+	ts, err := time.Parse(time.RFC3339, p.Timestamp)
+	if err != nil || ts.Before(now.Add(-7*24*time.Hour)) || ts.After(now.Add(5*time.Minute)) {
+		ts = now
+	}
+	return &db.Reading{SensorID: p.SensorID, Temp: *p.Temp, DoorOpen: p.DoorOpen, Battery: *p.Battery, Timestamp: ts.UTC()}, !p.Buffered, nil
 }

@@ -5,20 +5,15 @@ Thank you for your interest in this project. ColdChain is a portfolio project de
 ## Development Setup
 
 ```bash
-# Backend
-cd backend/cmd/coldchain
-go run main.go --seed-demo
+make demo        # builds the dashboard and server, runs with demo data
+make simulate    # in a second terminal
+make test        # Go, web and Flutter checks
 
-# Frontend
-cd web/dashboard
-npm install
-npm run dev        # Vite dev server on :5173
-npm run build      # Production build into backend/internal/web/dist
-
-# Simulator
-cd simulator
-go run sensor_simulator.go
+cd web/dashboard && npm run dev   # dashboard with hot reload
+cd firmware && pio run            # compile the ESP32 sketch
 ```
+
+The dev server on :5173 needs `/api` proxied to the backend (see `vite.config.ts`).
 
 ## Architecture Decisions
 
@@ -35,10 +30,9 @@ go run sensor_simulator.go
 
 ## Before Submitting
 
-- Ensure `go build ./backend/cmd/coldchain` succeeds
-- Ensure `cd web/dashboard && npm run build` succeeds
+- Ensure `make test` succeeds
 - Update README.md if adding features
 
 ## License
 
-AGPL-3.0
+GPL-3.0

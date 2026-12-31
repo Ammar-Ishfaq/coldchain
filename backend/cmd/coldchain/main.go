@@ -23,6 +23,7 @@ import (
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/broker"
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/db"
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/events"
+	"github.com/Ammar-Ishfaq/coldchain/backend/internal/mcpserver"
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/monitor"
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/mqtt"
 	"github.com/Ammar-Ishfaq/coldchain/backend/internal/web"
@@ -48,6 +49,7 @@ func run() error {
 		seed       = flag.Bool("seed-demo", os.Getenv("COLDCHAIN_SEED_DEMO") == "true", "seed demo sensors into an empty database")
 		offline    = flag.Duration("offline-after", monitor.DefaultConfig.OfflineAfter, "silence before a sensor is offline")
 		doorGrace  = flag.Duration("door-grace", monitor.DefaultConfig.DoorGrace, "how long a door may stay open")
+		mcpWrite   = flag.Bool("mcp-write", os.Getenv("COLDCHAIN_MCP_WRITE") == "true", "let MCP clients acknowledge and resolve alerts")
 		user, pass = os.Getenv("COLDCHAIN_MQTT_USERNAME"), os.Getenv("COLDCHAIN_MQTT_PASSWORD")
 	)
 	flag.Parse()
@@ -115,6 +117,8 @@ func run() error {
 	r.Use(middleware.Recoverer, api.SecurityHeaders)
 	h := &api.Handler{DB: database, Hub: hub, Monitor: mon, APIKey: key, MQTTConnected: sub.Connected}
 	r.Route("/api/v1", h.Routes)
+	ai := &mcpserver.Server{DB: database, Hub: hub, Monitor: mon, AllowWrite: *mcpWrite}
+	r.Handle("/mcp", ai.Handler(key))
 	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"ok"}`))

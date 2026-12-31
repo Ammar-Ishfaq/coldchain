@@ -19,6 +19,7 @@ ColdChain is a full-stack IoT project that demonstrates end-to-end embedded syst
 | Embedded | ESP32, C++, DS18B20, MQTT QoS 1, offline buffering | [`firmware/`](firmware/) |
 | Messaging | MQTT topics, last will, built-in broker | [`backend/internal/mqtt`](backend/internal/mqtt), [`broker`](backend/internal/broker) |
 | Backend | Go, REST, Server-Sent Events, SQLite, alert state machine | [`backend/`](backend/) |
+| AI | Model Context Protocol server, official Go SDK | [`backend/internal/mcpserver`](backend/internal/mcpserver) |
 | Web | React, TypeScript, Vite, Tailwind, Motion, Recharts | [`web/dashboard`](web/dashboard) |
 | Mobile | Flutter for Android and iOS, custom painters, adaptive layouts | [`flutter/coldchain_app`](flutter/coldchain_app) |
 | Delivery | Single-binary deploy, tests, GitHub Actions | [`Makefile`](Makefile), [`ci.yml`](.github/workflows/ci.yml) |
@@ -89,6 +90,7 @@ The built-in broker must listen on the LAN (`--embedded-broker :1883`) with `COL
 | `COLDCHAIN_MQTT_BROKER` / `--mqtt-broker` | External broker (default `tcp://localhost:1883`) |
 | `COLDCHAIN_MQTT_USERNAME`, `COLDCHAIN_MQTT_PASSWORD` | Broker credentials |
 | `COLDCHAIN_EMBEDDED_BROKER` / `--embedded-broker` | Address for the built-in broker |
+| `COLDCHAIN_MCP_WRITE` / `--mcp-write` | Let MCP clients change alerts (off) |
 | `COLDCHAIN_WEBHOOK_URL` | POSTed when an alert opens or clears |
 | `--offline-after`, `--door-grace` | Alert timings (90s, 30s) |
 
@@ -104,6 +106,26 @@ The built-in broker must listen on the LAN (`--embedded-broker :1883`) with `COL
 | `/alerts/{id}/acknowledge`, `/alerts/{id}/resolve` | POST |
 | `/stats`, `/stream` | GET |
 
+## MCP (AI assistants)
+
+The server speaks the [Model Context Protocol](https://modelcontextprotocol.io) at `/mcp` (streamable HTTP). Send the API key as a bearer token or as `X-API-Key`. With `make demo` running:
+
+```bash
+claude mcp add --transport http coldchain http://127.0.0.1:8080/mcp --header "Authorization: Bearer demo-key"
+```
+
+Then ask, for example, "Which fridges went out of range today?"
+
+| Tool | Does |
+|---|---|
+| `list_sensors` | Sensors, limits, latest readings and totals |
+| `get_report` | MKT, excursions and time out of range |
+| `get_readings` | Temperature, door and battery history |
+| `get_alerts` | Open alerts, or one sensor's history |
+| `acknowledge_alert`, `resolve_alert` | Only with `--mcp-write` or `COLDCHAIN_MCP_WRITE=true` |
+
+With write access on, an assistant can close a real temperature alert. Leave it off where a missed alert matters, such as vaccine storage, unless a person checks each action.
+
 ## MQTT topics
 
 | Topic | Payload |
@@ -114,7 +136,8 @@ The built-in broker must listen on the LAN (`--embedded-broker :1883`) with `COL
 ## Known limits
 
 - The firmware compiles but has not yet been run on physical hardware.
-- No TLS built in: put a reverse proxy in front for internet use, and use a TLS broker.
+- No TLS built in, and the server listens on all interfaces by default, so the API key travels in clear text. Put a TLS reverse proxy in front on any shared or public network, and use a TLS broker.
+- `demo-key` is public and is what `make` uses when `COLDCHAIN_API_KEY` is unset. Set your own key for any real deployment.
 - One shared API key; no user accounts.
 - Resolving an alert by hand while its cause persists opens a new one.
 - No phone push notifications while the app is closed (use the webhook).
